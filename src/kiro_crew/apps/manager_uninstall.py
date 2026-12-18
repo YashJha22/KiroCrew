@@ -680,6 +680,15 @@ def uninstall_app(name: str, *, keep_data: bool = True, retired_builtin: bool = 
     from kiro_crew.apps import crew_api_grant  # noqa: PLC0415
 
     crew_api_grant.after_uninstall(name)
+    work_folders_left: list[str] = []
+    if not keep_data:
+        # The work folder its conversations mounted is kept, never deleted, and it
+        # stops being granted, so a later App under this name mounts none of its files.
+        from kiro_crew.dashboard.crew_api_conversations import (  # noqa: PLC0415
+            leave_work_folders,
+        )
+
+        work_folders_left = leave_work_folders(name)
 
     # Committed: only now does the owner's disable go, so the app was never seen
     # enabled while its tree was on disk. A failure leaves it for a later app
@@ -809,6 +818,11 @@ def uninstall_app(name: str, *, keep_data: bool = True, retired_builtin: bool = 
     request_hiding_refresh()
     if counted is not None:
         _count_uninstall(counted, keep_data=keep_data)
+    if work_folders_left:
+        residual += (
+            f" WARNING: {name!r}'s Crew API work folder was kept at "
+            f"{', '.join(work_folders_left)}. Delete it by hand."
+        )
     return AppResult(ok=True, name=name, message=f"uninstalled {name}{residual}")
 
 
