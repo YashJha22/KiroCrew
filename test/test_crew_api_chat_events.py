@@ -1174,4 +1174,32 @@ def test_a_reopened_stream_keeps_its_marker_until_clean_shutdown(log) -> None:
     assert log._open_path(chat).exists()
     log.closed_cleanly()
     assert not log._open_path(chat).exists()
-    assert ChatLog(directory=log.directory).events_after(chat, 0, 100)["latest_seq"] == 2
+    # The reopened stream starts at gap 2, above the closed stream's newest number.
+    assert ChatLog(directory=log.directory).events_after(chat, 2, 100)["latest_seq"] == 4
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_kept_from_before_a_close_is_410_once_the_chat_reopens(log) -> None:
+    world, state = _served(_row("c1", 1))
+    _open(log, state, "c1")
+    chat_events.turn_started(state, world.slots["c1"], 1)
+    chat_events.turn_ended(state, world.slots["c1"], 1, "completed", replied=True)
+    await _settle(state)
+    chat = _chat("c1")
+    kept = log.page(chat, None, 10)["latest_seq"]
+    assert kept == 3
+    chat_events.closed(chat, state)
+    assert log.chats() == set()
+    # Opened again from History, after a restart: the same id, and a new stream.
+    reopened = ChatLog(directory=log.directory)
+    reopened.create(chat)
+    start = reopened.page(chat, None, 10)["latest_seq"]
+    for turn in (2, 3):
+        assert reopened.put(chat, records.TURN_STARTED, turn=turn)
+        assert reopened.put(chat, records.TURN_COMPLETED, turn=turn, result="completed")
+    with pytest.raises(Resync):
+        reopened.page(chat, kept, 10)
+    assert [e["type"] for e in reopened.page(chat, start, 10)["events"]] == [
+        records.TURN_STARTED,
+        records.TURN_COMPLETED,
+    ] * 2
