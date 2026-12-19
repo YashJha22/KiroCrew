@@ -467,7 +467,47 @@ async def api_kirocrew_agent_avatar_upload(request: web.Request) -> web.Response
                 {"error": f"Agent '{name}' not found", "code": "agent_not_found"},
                 status=404,
             )
-        await _drained_to_thread(_stage)
+        from kiro_crew.dashboard.handlers.undo_identity_guard import (
+            REQ_CARD_UNDO_CREWMATE_EXPECT,
+            UNDO_IDENTITY_CHANGED_CODE,
+            UNDO_IDENTITY_CHANGED_MESSAGE,
+            identity_mismatch,
+        )
+
+        undo_expect = request.get(REQ_CARD_UNDO_CREWMATE_EXPECT)
+
+        def _stage_if_same_bot(expect: str) -> bool:
+            """Stage only while the record on disk is still the expected Bot.
+
+            The cross-process namespace lock is held across the check and the
+            staging: a CLI delete and same-name create each take it, so neither
+            can land between the two.
+            """
+            from kiro_crew.config.loader import update_config_locked
+            from kiro_crew.memory_stores import memory_store_namespace_lock
+
+            with memory_store_namespace_lock():
+                seen: list[object] = []
+
+                def _read(data: dict) -> None:
+                    agents = data.get("agents")
+                    current = agents.get(name) if isinstance(agents, dict) else None
+                    seen.append(current.get("member_id") if isinstance(current, dict) else None)
+                    return None
+
+                update_config_locked(mutate=_read)
+                if identity_mismatch(expect, (seen[-1] if seen else None) or None):
+                    return False
+                _stage()
+                return True
+
+        if not (isinstance(undo_expect, str) and undo_expect):
+            await _drained_to_thread(_stage)
+        elif not await _drained_to_thread(_stage_if_same_bot, undo_expect):
+            return web.json_response(
+                {"error": UNDO_IDENTITY_CHANGED_MESSAGE, "code": UNDO_IDENTITY_CHANGED_CODE},
+                status=409,
+            )
     _sel().log_api_access(
         caller=request.get("user", "dashboard"),
         operation="agent.avatar_upload",
