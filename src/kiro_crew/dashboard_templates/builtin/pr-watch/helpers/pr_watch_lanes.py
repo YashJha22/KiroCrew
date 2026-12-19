@@ -5,6 +5,9 @@ checks with ``gh`` and prints ``{"field": "lanes", "value": [...]}`` on stdout:
 
     python3 pr_watch_lanes.py --repo OWNER/NAME --pr 123 [--pr 124 ...]
 
+``--pr`` takes what ``gh pr checks`` takes: ``123``, ``#123``, the PR's link or its
+head branch. Each lane carries the PR's number.
+
 Every lane gets owner ``""``: fill in who clears each red or skipped one before you
 write it. Standard library only, so it runs wherever ``gh`` does.
 """
@@ -36,8 +39,7 @@ def _no_checks_yet(out: subprocess.CompletedProcess[str]) -> bool:
     )
 
 
-def _checks(repo: str, pr: str) -> list[dict[str, object]]:
-    args = ["pr", "checks", pr, "--repo", repo, "--json", "name,bucket"]
+def _gh(*args: str) -> str:
     out = subprocess.run(
         ["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False
     )
@@ -46,22 +48,37 @@ def _checks(repo: str, pr: str) -> list[dict[str, object]]:
     # with no check yet (just pushed, or every workflow filtered out): that PR has no
     # lane, and the other watched PRs keep theirs.
     if not out.stdout.strip():
-        if _no_checks_yet(out):
-            return []
+        if args[:2] == ("pr", "checks") and _no_checks_yet(out):
+            return "[]"
         sys.exit(f"gh {' '.join(args)} failed: {out.stderr.strip() or out.returncode}")
-    rows = json.loads(out.stdout)
+    return out.stdout
+
+
+def _checks(repo: str, pr: str) -> list[dict[str, object]]:
+    rows = json.loads(_gh("pr", "checks", pr, "--repo", repo, "--json", "name,bucket"))
     return rows if isinstance(rows, list) else []
+
+
+def _number(repo: str, pr: str) -> int:
+    """*pr*'s number; gh is asked only for a spelling ``int()`` does not read."""
+    try:
+        return int(pr)
+    except ValueError:
+        return int(json.loads(_gh("pr", "view", pr, "--repo", repo, "--json", "number"))["number"])
 
 
 def build(repo: str, prs: list[str]) -> dict[str, object]:
     lanes: list[dict[str, object]] = []
     for pr in prs:
+        number: int | None = None
         for check in _checks(repo, pr):
             state = _STATE.get(str(check.get("bucket") or ""))
             if state is None:
                 continue
+            if number is None:
+                number = _number(repo, pr)
             lanes.append(
-                {"name": str(check.get("name") or ""), "state": state, "owner": "", "pr": int(pr)}
+                {"name": str(check.get("name") or ""), "state": state, "owner": "", "pr": number}
             )
     return {"field": "lanes", "value": lanes}
 
