@@ -14,14 +14,17 @@ every stubbed server falls back to per-session exec and a daemon on the previous
 code keeps its pooled backends running.
 
 These tests pin the ordering (sessions closed, broker stopped,
-exec), that a refused or deferred restart leaves the broker serving, and that a
+exec), that a refused or deferred restart leaves the broker serving, that a
 broker which will not stop cannot strand a gateway whose sessions are already
-closed.
+closed, and the line the stop logs on how the daemon ended.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import re
 import shutil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -229,3 +232,74 @@ class TestTheDaemonThisGatewayOwns:
         manager.shutdown.assert_awaited_once_with()
         assert orch._mcp_gateway_manager is None
         assert seen == ["close_all", "shutdown", "exec"]
+
+
+class _Daemon:
+    """The spawned gatewayd as ``_terminate_process`` drives it."""
+
+    pid = 4242
+
+    def __init__(self, *, drains: bool) -> None:
+        self.returncode: int | None = None
+        self._drains = drains
+        self._exited = asyncio.Event()
+
+    def _exit(self, code: int) -> None:
+        self.returncode = code
+        self._exited.set()
+
+    def send_signal(self, _sig) -> None:
+        if self._drains:
+            self._exit(0)
+
+    def kill(self) -> None:
+        self._exit(-platform_compat.SIGKILL)
+
+    async def wait(self) -> int | None:
+        await self._exited.wait()
+        return self.returncode
+
+
+class TestTheBrokerStopSaysHowTheDaemonEnded:
+    """The stop logs one line on how the daemon it spawned ended, so a slow restart
+    step says what it waited on."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("drains", "ended"),
+        [(True, "drained"), (False, "SIGKILLed after the drain budget")],
+    )
+    async def test_one_info_line_names_the_outcome_the_time_and_the_recorded_backends(
+        self, monkeypatch, tmp_path, caplog, drains, ended
+    ):
+        from kiro_crew.mcp_gateway import manager as manager_module
+        from kiro_crew.mcp_gateway.manager import GatewayManager, GatewaySpec
+
+        if not drains:
+            # An expired grace: a daemon that ignores SIGTERM is SIGKILLed at once.
+            monkeypatch.setattr(manager_module, "_SHUTDOWN_GRACE_SECS", 0)
+        # Pids above any pid_max: the reap after the SIGKILL finds nothing to signal.
+        (tmp_path / "gateway.sock.backends").write_text(
+            "9999991 start-a\n9999992 start-b\n", encoding="utf-8"
+        )
+        manager = GatewayManager(GatewaySpec(socket_path=tmp_path / "gateway.sock"))
+        manager._process = _Daemon(drains=drains)  # type: ignore[assignment]
+        orch = _real_orchestrator()
+        orch._mcp_gateway_manager = manager
+
+        with caplog.at_level(logging.INFO, logger="kiro_crew.slack.gateway"):
+            await orch._stop_mcp_broker()
+
+        lines = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kiro_crew.slack.gateway"
+            and r.levelno == logging.INFO
+            and r.getMessage().startswith("mcp-gateway: broker pid=")
+        ]
+        assert len(lines) == 1, lines
+        assert re.fullmatch(
+            rf"mcp-gateway: broker pid=4242 {ended} in \d+\.\ds; "
+            r"2 backends on record at the stop",
+            lines[0],
+        ), lines[0]
