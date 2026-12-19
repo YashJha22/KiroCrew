@@ -2,11 +2,20 @@
 
 One JSON file per response under ``member-records/crew-api-responses/``, which no
 sandbox can read or write. A record holds the ``Response`` the turn was answered
-with, the turn's input items, and, when the turn was answered as a stream, the text of
-each delta that stream sent: enough to make its events again, and no event is kept. The reply, the failure reason and each input text passed the route's
-redaction before they reached the file. ``metadata``, the model name and the names of
+with (its reply, its tool calls and its approvals, in order), the turn's input items,
+and, when the turn was answered as a stream, the text of each delta that stream sent
+and each tool call, result and approval between them: enough to make its events
+again, and no event is kept. The reply, each call's texts, the failure reason and each
+input text passed the route's redaction before they reached the file. ``metadata``, the model name and the names of
 ignored fields are in it as the owner sent them: only the machine owner makes a
 record and reads it, and redacting a pair would break an id that looks like a key.
+
+A turn with a tool call, an approval or more than one message item keeps two files.
+The record file holds what a build without tool items reads: the ``Response`` with its
+reply as one ``message`` item, and no stream. Its items and its stream are in a side
+file next to it, whose name no such build reads or sweeps, so running one on the same
+data directory moves no record aside, and the side file is read again after the next
+upgrade.
 
 A record is written once, when its turn has ended. A turn still running is held in
 memory only (:attr:`ResponseStore.live`), so a turn the gateway did not see end
@@ -71,7 +80,9 @@ MAX_REPLY_BYTES: Final = 1024 * 1024
 MAX_REQUEST_BYTES: Final = 1024 * 1024
 #: The most of a record file that is read, and so the most :meth:`ResponseStore.save`
 #: writes: it refuses a larger file, so no record is written that cannot be read
-#: back. A file holds the reply at most twice (the ``Response`` and the stream's
+#: back. It guards the disk and the gateway's memory: a read holds the whole file and
+#: what it parses to. A side file is kept within it by its own bounds (see
+#: :meth:`ResponseStore.save`). A file holds the reply at most twice (the ``Response`` and the stream's
 #: deltas) and the redacted request once, and spells a character in at most six
 #: bytes for each of its UTF-8 bytes (a control character), so a record within the
 #: two limits above reaches this only when redaction made its input several times
@@ -110,10 +121,15 @@ class RecordNotDurable(OSError):
 _ID_RE: Final = re.compile(r"resp_[0-9a-f]{32}")
 _CONVERSATION_ID_RE: Final = re.compile(r"conv_[0-9a-f]{32}")
 _ITEM_ID_RE: Final = re.compile(r"msg_[0-9a-f]{32}")
+_CALL_ID_RE: Final = re.compile(r"mcp_[0-9a-f]{32}")
+_APPROVAL_ID_RE: Final = re.compile(r"apr_[0-9a-f]{32}")
 _SUFFIX: Final = ".json"
 #: The empty marker file that says a record's turn was a schedule's run. Its name does
 #: not end in ``_SUFFIX``, so no record reader or sweep of any build takes it for one.
 _SCHEDULE_SUFFIX: Final = ".schedule"
+#: The side file of a record with tool items (see the module docstring). Its name
+#: does not end in ``_SUFFIX`` either.
+_SIDE_SUFFIX: Final = ".tools"
 #: What follows a record's file name once ``crew_api_approval_records.set_aside``
 #: moved it aside; the sweep finds the copies by it.
 _ASIDE: Final = ".damaged-"
@@ -146,8 +162,9 @@ def _is_item_id(value: Any) -> bool:
 # field a read serves is one of three kinds, and a read route relies on that:
 #   fixed    an id of this gateway's shape (the turn's, an item's, the conversation's),
 #            a number, or one of the values named here;
-#   text     ``text``, ``message`` and the stream's ``deltas``: free text, which a
-#            read redacts;
+#   text     ``text``, ``message``, a call's ``server_label``, ``name``,
+#            ``arguments`` and ``output``, and the stream's ``deltas`` and marks:
+#            free text, which a read redacts;
 #   as sent  ``metadata``, ``model`` and ``crew.ignored_parameters``: the owner's own.
 # ``namespace`` and ``created_by_grant`` are kept and never served. A field of no
 # kind does not exist: the key sets are exact.
@@ -156,9 +173,13 @@ _ROLES_SENT: Final = ("user", "assistant", "developer", "system")
 _ITEM_STATUSES: Final = ("in_progress", "completed", "incomplete")
 #: How a turn can have ended, and so every status a kept ``Response`` can have.
 _ENDED: Final = ("completed", "failed", "cancelled", "incomplete")
-#: The one error code and the one cut-short reason ``POST /v1/responses`` gives.
+#: The one error code and the cut-short reasons ``POST /v1/responses`` gives.
 _ERROR_CODE: Final = "server_error"
-_CUT_REASONS: Final = ("turn_time_limit",)
+_CUT_REASONS: Final = ("turn_time_limit", "turn_token_limit", "tool_call_limit")
+#: The cut-short reasons a build without tool items reads in a record file. A record
+#: with another reason, or with ``crew.omitted_tool_items``, keeps them in its side
+#: file, so such a build still reads the record file.
+_PLAIN_REASONS: Final = ("turn_time_limit",)
 _RESPONSE_KEYS: Final = frozenset(
     {
         "id",
@@ -212,6 +233,58 @@ def _check_item(item: Any, roles: tuple[str, ...], kind: str) -> None:
         _check_part(part, kind)
 
 
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _check_call(item: Any) -> None:
+    """One ``mcp_call`` item."""
+    _need(
+        isinstance(item, dict)
+        and set(item)
+        == {"type", "id", "status", "server_label", "name", "arguments", "output", "error"},
+        "call item",
+    )
+    _need(
+        item["type"] == "mcp_call"
+        and isinstance(item["id"], str)
+        and _CALL_ID_RE.fullmatch(item["id"]) is not None
+        # A kept turn has ended, and so has each of its calls.
+        and item["status"] in ("completed", "incomplete")
+        and all(_is_text(item[k]) for k in ("server_label", "name", "arguments"))
+        and (item["output"] is None or _is_text(item["output"]))
+        # Only a call whose result came has an output.
+        and (item["status"] == "completed" or item["output"] is None) and item["error"] is None,
+        "call item",
+    )
+
+
+def _check_approval(item: Any) -> None:
+    """One ``mcp_approval_request`` item."""
+    _need(
+        isinstance(item, dict) and set(item) == {"type", "id", "server_label", "name", "arguments"},
+        "approval item",
+    )
+    _need(
+        item["type"] == "mcp_approval_request"
+        and isinstance(item["id"], str)
+        and _APPROVAL_ID_RE.fullmatch(item["id"]) is not None
+        and all(_is_text(item[k]) for k in ("server_label", "name", "arguments")),
+        "approval item",
+    )
+
+
+def _check_output(item: Any) -> None:
+    """One output item of a ``Response``."""
+    kind = item.get("type") if isinstance(item, dict) else None
+    if kind == "mcp_call":
+        _check_call(item)
+    elif kind == "mcp_approval_request":
+        _check_approval(item)
+    else:
+        _check_item(item, ("assistant",), "output_text")
+
+
 def _check_response(response: Any, response_id: str) -> None:
     """A ``Response`` as ``POST /v1/responses`` builds it for a turn that ended."""
     _need(
@@ -236,7 +309,6 @@ def _check_response(response: Any, response_id: str) -> None:
         and response["status"] in _ENDED
         and isinstance(response["model"], str)
         and isinstance(response["output"], list)
-        and len(response["output"]) <= 1
         and response["usage"] is None,
         "response",
     )
@@ -245,7 +317,9 @@ def _check_response(response: Any, response_id: str) -> None:
         "response metadata",
     )
     for item in response["output"]:
-        _check_item(item, ("assistant",), "output_text")
+        _check_output(item)
+    ids = [item["id"] for item in response["output"]]
+    _need(len(set(ids)) == len(ids), "output item ids")
     _need(
         error is None
         or (
@@ -266,22 +340,64 @@ def _check_response(response: Any, response_id: str) -> None:
         ),
         "response incomplete_details",
     )
+    omitted: Any = crew.get("omitted_tool_items", 1) if isinstance(crew, dict) else None
     _need(
         isinstance(crew, dict)
-        and set(crew) == {"ignored_parameters"}
+        and set(crew) - {"omitted_tool_items"} == {"ignored_parameters"}
         and isinstance(crew["ignored_parameters"], list)
-        and all(isinstance(name, str) for name in crew["ignored_parameters"]),
+        and all(isinstance(name, str) for name in crew["ignored_parameters"])
+        # Present only when not zero.
+        and _is_int(omitted) and omitted > 0,
         "response crew field",
     )
+
+
+def _check_mark(mark: Any) -> None:
+    """One mark of a stream: ``[deltas before it, kind, payload]``."""
+    from kiro_crew.dashboard.crew_api_response_stream import ASK, CALL, CUT, DROP, RESULT, SPLIT
+
+    _need(isinstance(mark, list) and len(mark) == 3 and _is_int(mark[0]), "stream mark")
+    count, kind, payload = mark
+    _need(count >= 0 and isinstance(payload, dict), "stream mark")
+    if kind == CALL:
+        # A refinement names only the fields it changed (:func:`_check_stream`).
+        _need(
+            "call" in payload
+            and set(payload) <= {"call", "server_label", "name", "arguments"}
+            and all(_is_text(v) for v in payload.values()),
+            "stream mark",
+        )
+    elif kind == RESULT:
+        _need(
+            set(payload) == {"call", "output"}
+            and _is_text(payload["call"])
+            and (payload["output"] is None or _is_text(payload["output"])),
+            "stream mark",
+        )
+    elif kind in (CUT, DROP, SPLIT):
+        _need(payload == {}, "stream mark")
+    else:
+        _need(kind == ASK, "stream mark")
+        _check_approval(payload)
 
 
 def _check_stream(stream: Any, response: dict[str, Any]) -> None:
     """What is kept of a stream, and that it agrees with the ``Response`` it ended on.
 
     The events themselves are not kept: ``crew_api_response_stream.rebuilt`` makes
-    them from the ``Response`` and these texts, so no event can be malformed.
+    them from the ``Response`` and these texts, so no event can be malformed. A record
+    written before marks were kept has none.
     """
-    _need(isinstance(stream, dict) and set(stream) == {"deltas", "item_id", "error"}, "stream")
+    from kiro_crew.dashboard.crew_api_response_stream import CALL, rebuilt
+
+    _need(
+        isinstance(stream, dict)
+        and (
+            set(stream) == {"deltas", "item_id", "marks", "error"}
+            or set(stream) == {"deltas", "item_id", "error"}
+        ),
+        "stream",
+    )
     deltas, output = stream["deltas"], response["output"]
     _need(
         isinstance(deltas, list)
@@ -290,12 +406,34 @@ def _check_stream(stream: Any, response: dict[str, Any]) -> None:
         and isinstance(stream["error"], bool),
         "stream",
     )
+    if "marks" in stream:
+        marks = stream["marks"]
+        _need(isinstance(marks, list), "stream")
+        opened: set[str] = set()
+        for mark in marks:
+            _check_mark(mark)
+            if mark[1] == CALL:
+                # A call's first mark opens it, with every field.
+                _need(mark[2]["call"] in opened or len(mark[2]) == 4, "stream mark")
+                opened.add(mark[2]["call"])
+        _need(
+            all(a[0] <= b[0] for a, b in zip(marks, marks[1:]))
+            and all(mark[0] <= len(deltas) for mark in marks),
+            "stream marks",
+        )
+    else:
+        # A record from before marks: at most its one message.
+        _need(len(output) <= 1 and all(i["type"] == "message" for i in output), "stream")
     if stream["error"]:
         # Closed on an ``error`` event: the turn could not be answered.
         _need(
             response["status"] == "failed" and response["error"] is not None and not output,
             "stream ending",
         )
+        return
+    if "marks" in stream:
+        # Closed on its Response: made again, the stream ends on exactly that Response.
+        _need(rebuilt(response, stream)[-1]["response"] == response, "stream text")
         return
     # Closed on its Response: the deltas carried exactly that Response's text.
     text = output[0]["content"][0]["text"] if output else ""
@@ -335,7 +473,7 @@ def reply_bytes(record: dict[str, Any]) -> int:
     event, the text its deltas carried.
     """
     output = record["response"]["output"]
-    text = output[0]["content"][0]["text"] if output else ""
+    text = "".join(i["content"][0]["text"] for i in output if i["type"] == "message")
     stream = record["stream"]
     carried = "".join(stream["deltas"]) if stream is not None else ""
     return max(_size(text), _size(carried))
@@ -352,6 +490,113 @@ def request_bytes(texts: list[str], ignored: list[str]) -> int:
     the turn; the record's own redacted texts can be longer and are not measured
     again, so a request within the limit is never dropped for what redaction added."""
     return sum(_size(text) for text in [*texts, *ignored])
+
+
+def _plain_output(output: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the record file keeps of *output*: its reply as one ``message`` item under
+    the first message's id, the most items a build without tool items reads."""
+    messages = [item for item in output if item["type"] == "message"]
+    if not messages:
+        return []
+    statuses = {item["status"] for item in messages}
+    text = "".join(item["content"][0]["text"] for item in messages)
+    part = {"type": "output_text", "text": text, "annotations": []}
+    return [
+        {
+            "type": "message",
+            "id": messages[0]["id"],
+            "role": "assistant",
+            "status": "completed" if statuses == {"completed"} else "incomplete",
+            "content": [part],
+        }
+    ]
+
+
+def _details(response: dict[str, Any]) -> dict[str, Any]:
+    """The fields of *response* a build without tool items may not read."""
+    return {"incomplete_details": response["incomplete_details"], "crew": response["crew"]}
+
+
+def _plain_details(response: dict[str, Any]) -> dict[str, Any]:
+    """:func:`_details` as such a build reads them: without a reason it does not know and
+    without ``crew.omitted_tool_items``."""
+    cut = response["incomplete_details"]
+    crew = {"ignored_parameters": response["crew"]["ignored_parameters"]}
+    plain_cut = cut if cut is None or cut["reason"] in _PLAIN_REASONS else None
+    return {"incomplete_details": plain_cut, "crew": crew}
+
+
+def _split(kept: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The record file's content, and the side file's, or ``None`` when the record
+    holds nothing a build without tool items rejects: at most one ``message`` item,
+    a stream without marks, and only the response details such a build reads."""
+    response, stream = kept["response"], kept["stream"]
+    output = response["output"]
+    plain_shape = len(output) <= 1 and all(item["type"] == "message" for item in output)
+    plain_details = _plain_details(response)
+    details = _details(response)
+    if plain_shape and (stream is None or "marks" not in stream) and details == plain_details:
+        return kept, None
+    plain = {
+        **kept,
+        "response": {**response, **plain_details, "output": _plain_output(output)},
+        "stream": None,
+    }
+    side = {"output": output, "stream": stream}
+    if details != plain_details:
+        side["response"] = details
+    return plain, side
+
+
+def _joined(plain: dict[str, Any], side: Any) -> dict[str, Any]:
+    """The record *plain* with its *side* file's content, or ``ValueError``."""
+    _need(
+        isinstance(side, dict) and set(side) - {"response"} == {"output", "stream"},
+        "side file",
+    )
+    response = plain["response"]
+    output = side["output"]
+    _need(isinstance(output, list), "side file")
+    for item in output:
+        _check_output(item)
+    # The side file belongs to this record: its reply is the record file's.
+    _need(_plain_output(output) == response["output"], "side file")
+    details = side.get("response", {})
+    _need(isinstance(details, dict) and set(details) <= {"incomplete_details", "crew"}, "side file")
+    joined = {**response, **details, "output": output}
+    return {**plain, "response": joined, "stream": side["stream"]}
+
+
+def _without_side(plain: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+    """The record file *plain* kept without its side file: ``incomplete`` with the reason
+    the turn passed a bound for, else ``turn_token_limit``, unless the turn failed or
+    was cancelled. It keeps no stream: a stream made again from its items would not be
+    the one sent, so it is never written. The call and approval items it drops are
+    counted in ``crew.omitted_tool_items``."""
+    crew = dict(response["crew"])
+    dropped = sum(1 for item in response["output"] if item["type"] != "message")
+    if dropped:
+        crew["omitted_tool_items"] = crew.get("omitted_tool_items", 0) + dropped
+    kept = {**plain["response"], "crew": crew}
+    if response["status"] in ("completed", "incomplete"):
+        cut = response["incomplete_details"] or {"reason": "turn_token_limit"}
+        kept.update(status="incomplete", incomplete_details=cut)
+        for item in kept["output"]:
+            item["status"] = "incomplete"
+    return {**plain, "response": kept, "stream": None}
+
+
+def _side_set_aside(record: dict[str, Any]) -> dict[str, Any]:
+    """*record*, read from its record file alone because its side file could not be
+    believed: ``incomplete`` with its reason, else ``turn_token_limit``, unless the turn
+    failed or was cancelled. The record file holds no count of the tool items it lost,
+    so none is given."""
+    response = dict(record["response"])
+    if response["status"] in ("completed", "incomplete"):
+        cut = response["incomplete_details"] or {"reason": "turn_token_limit"}
+        response.update(status="incomplete", incomplete_details=cut)
+        response["output"] = [{**item, "status": "incomplete"} for item in response["output"]]
+    return {**record, "response": response}
 
 
 def belongs_to(turn: dict[str, Any], grant: str | None) -> bool:
@@ -391,6 +636,9 @@ class ResponseStore:
     def _marker(self, response_id: str) -> Path:
         return self._dir() / (response_id + _SCHEDULE_SUFFIX)
 
+    def _side(self, response_id: str) -> Path:
+        return self._dir() / (response_id + _SIDE_SUFFIX)
+
     def _expired(self, created_at: float) -> bool:
         return created_at + RETENTION_SECS <= self.clock()
 
@@ -403,9 +651,45 @@ class ResponseStore:
         kept = {name: record[name] for name in FIELDS}
         if reply_bytes(kept) > MAX_REPLY_BYTES:
             raise ValueError("the reply is too large to keep")
-        serialized = json.dumps(kept) + "\n"
+        plain, side = _split(kept)
+        # The side file is UTF-8, read back by :meth:`_with_side` with the same error
+        # handler: JSON can carry half of a surrogate pair. It fits within
+        # :data:`MAX_FILE_BYTES` by the bounds of what it holds, in UTF-8 bytes as JSON
+        # spells them: at most 6 bytes for each byte of text (a control character's
+        # escape), 4 for a 4-byte character, 2 for a quote or a backslash.
+        #   the reply, at most MAX_REPLY_BYTES (1 MiB) in its message items and
+        #   1 MiB in the stream's deltas (reply_bytes), each at most 6 MiB   12 MiB
+        #   the deltas' quotes and commas: a delta holds 1 byte at least, so
+        #   at most 1 Mi deltas of 4 bytes                                     4 MiB
+        #   call and approval texts: crew_api_response_feed.TOOL_TEXT_MAX
+        #   (1 MiB as side_bytes spells them) charged for each value given,
+        #   so each value once in the stream's marks and at most once in its
+        #   item; a value past it is " [cut]" (6 bytes)                    ~2 MiB
+        #   labels: per part crew_api_chat_stream.MAX_PARTS counts (1024 for
+        #   the slot's watched records together), at most 6 of LABEL_MAX
+        #   (256) characters (a call's id, server and name in its mark, its
+        #   server and name in its item, its result's call id), 6 bytes each 9 MiB
+        #   JSON keys, ids and statuses: under 0.5 KiB per tool item with its
+        #   marks, 0.2 KiB per message item (one per tool item, per kept cut
+        #   and per later turn of the cycle, MAX_PARTS bounds the cuts) and
+        #   20 bytes per drop mark                                         ~2 MiB
+        # 29 MiB of the 32. Only a cycle of thousands of turns, each adding a message
+        # item, can pass it: then the record file is kept alone (:func:`_without_side`).
+        if side is not None:
+            side_bytes = (json.dumps(side, ensure_ascii=False) + "\n").encode(
+                "utf-8", "surrogatepass"
+            )
+            if len(side_bytes) > MAX_FILE_BYTES:
+                logger.warning(
+                    "Crew API response %s kept incomplete without its tool items: they pass "
+                    "the file bound",
+                    response_id,
+                )
+                plain, side = _without_side(plain, kept["response"]), None
+        serialized = json.dumps(plain) + "\n"
         if len(serialized) > MAX_FILE_BYTES:
-            # ASCII, so characters are bytes. Never a file that could not be read back.
+            # The record file is ASCII, so characters are bytes. Never a file that could
+            # not be read back.
             raise ValueError("the record is too large to keep")
         path = self._path(response_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -422,6 +706,13 @@ class ResponseStore:
             os.utime(marker, (kept["created_at"], kept["created_at"]))
         else:
             marker.unlink(missing_ok=True)
+        side_path = self._side(response_id)
+        if side is not None:
+            # Before the record, as the marker: a record never reads back without it.
+            atomic_write(side_path, side_bytes, fsync=True, restrict_to_owner=True)
+            os.utime(side_path, (kept["created_at"], kept["created_at"]))
+        else:
+            side_path.unlink(missing_ok=True)
         # No newline translation: the file holds the bytes the size above counted.
         atomic_write(path, serialized, fsync=True, restrict_to_owner=True, newline="\n")
         # From here the record reads back, so a failure is not "nothing was written".
@@ -456,6 +747,7 @@ class ResponseStore:
             # RecursionError: a file nested deeper than the parser goes.
             self._set_aside(path)
             return None
+        record = self._with_side(record, response_id)
         with RETENTION_LOCK:
             kept_from = record["created_at"]
             if "conversation" in record["response"]:
@@ -467,6 +759,7 @@ class ResponseStore:
             if self._expired(kept_from):
                 path.unlink(missing_ok=True)
                 self._marker(response_id).unlink(missing_ok=True)
+                self._side(response_id).unlink(missing_ok=True)
                 return None
         # A marker that cannot be seen reads as none: the turn is then not readable
         # with schedules:manage alone, which only refuses more.
@@ -474,12 +767,58 @@ class ResponseStore:
             record[SCHEDULE_FIELD] = True
         return record
 
+    def _with_side(self, record: dict[str, Any], response_id: str) -> dict[str, Any]:
+        """*record* with its side file's tool items and stream. A side file that cannot
+        be believed is moved aside and the record reads with its messages only, marked
+        ``incomplete`` (:func:`_side_set_aside`), as its record file then says, so every
+        later read answers the same; one that cannot be read raises its ``OSError``, as
+        the record file does."""
+        side = self._side(response_id)
+        try:
+            raw = read_bytes_with_retry(side, max_bytes=MAX_FILE_BYTES)
+        except FileNotFoundError:
+            return record
+        try:
+            side_raw = json.loads(raw.decode("utf-8", "surrogatepass"))
+            return _checked(_joined(record, side_raw), response_id)
+        except (ValueError, RecursionError):
+            aside = _side_set_aside(record)
+            if aside != record:
+                # Before the side file moves: a read that finds it still there marks
+                # the record again, and none reads the record file alone as it was.
+                self._rewrite(response_id, aside)
+            self._set_aside(side)
+            return aside
+
+    def _rewrite(self, response_id: str, record: dict[str, Any]) -> None:
+        """Write *record* over its record file, keeping the file's time, which its
+        retention counts from. A failure is logged: this read still answers *record*."""
+        path = self._path(response_id)
+        try:
+            with RETENTION_LOCK:
+                kept_from = path.stat().st_mtime
+                atomic_write(
+                    path,
+                    json.dumps(record) + "\n",
+                    fsync=True,
+                    restrict_to_owner=True,
+                    newline="\n",
+                )
+                os.utime(path, (kept_from, kept_from))
+        except OSError as exc:
+            logger.warning(
+                "Crew API response record %s not marked incomplete: %s",
+                path.name,
+                type(exc).__name__,
+            )
+
     def discard(self, response_id: str) -> None:
         """Remove the record of *response_id*, so the turn reads as one not kept."""
         if is_response_id(response_id):
             with RETENTION_LOCK:
                 self._path(response_id).unlink(missing_ok=True)
                 self._marker(response_id).unlink(missing_ok=True)
+                self._side(response_id).unlink(missing_ok=True)
 
     def keep_with(self, response_ids: list[str], latest_turn_at: float) -> None:
         """Keep the records of a conversation's turns as long as the conversation.
@@ -548,6 +887,19 @@ class ResponseStore:
         except OSError:
             return 0
         for entry in entries:
+            name, _, aside = entry.name.partition(_ASIDE)
+            sided = name.removesuffix(_SIDE_SUFFIX)
+            if sided != name:
+                # A side file goes once its record is gone (or it was moved aside) and
+                # its own time is up.
+                if is_response_id(sided) and (aside or not os.path.lexists(self._path(sided))):
+                    try:
+                        with RETENTION_LOCK:
+                            if self._expired(os.stat(entry.path, follow_symlinks=False).st_mtime):
+                                os.unlink(entry.path)
+                    except OSError:
+                        pass
+                continue
             marked = entry.name.removesuffix(_SCHEDULE_SUFFIX)
             if marked != entry.name:
                 # A marker goes once its record is gone and its own time is up.
@@ -569,6 +921,12 @@ class ResponseStore:
                     if self._expired(os.stat(entry.path, follow_symlinks=False).st_mtime):
                         os.unlink(entry.path)
                         removed += 1
+                        if not aside:
+                            # Its side file and marker go with it, as :meth:`load` removes
+                            # them: the scan may have met them before the record.
+                            response_id = name.removesuffix(_SUFFIX)
+                            self._side(response_id).unlink(missing_ok=True)
+                            self._marker(response_id).unlink(missing_ok=True)
             except OSError:
                 continue
         return removed

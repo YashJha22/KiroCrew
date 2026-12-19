@@ -709,3 +709,100 @@ def test_the_sweep_keeps_a_mark_while_its_record_is_kept(
     store.sweep()
     assert _marker(store).exists()
     assert not _marker(store, OTHER).exists()
+
+
+def _with_call(response_id: str = ID) -> dict[str, Any]:
+    """A JSON turn's record whose reply follows one tool call."""
+    call = {
+        "type": "mcp_call",
+        "id": "mcp_" + "c" * 32,
+        "status": "completed",
+        "server_label": "builtin",
+        "name": "fs_read",
+        "arguments": "{}",
+        "output": "notes",
+        "error": None,
+    }
+    response = _response(response_id)
+    response["output"] = [call, *response["output"]]
+    return _record(response_id, response=response, stream=None)
+
+
+def _side(store: ResponseStore, response_id: str = ID) -> Path:
+    return _path(store, response_id).with_name(f"{response_id}.tools")
+
+
+def test_a_tool_turns_record_file_holds_its_messages_only(store: ResponseStore) -> None:
+    store.save(_with_call())
+    raw = json.loads(_path(store).read_text(encoding="utf-8"))
+    assert [i["type"] for i in raw["response"]["output"]] == ["message"]
+    assert _side(store).is_file()
+    assert store.load(ID) == _with_call()
+    # Saved again with no tool item, it keeps no side file.
+    store.save(_record())
+    assert not _side(store).exists()
+
+
+def test_the_sweep_keeps_a_side_file_while_its_record_is_kept(
+    store: ResponseStore, clock: _Clock
+) -> None:
+    store.save(_with_call())
+    store.save(_with_call(OTHER))
+    later = START + records.RETENTION_SECS + 10
+    os.utime(_path(store), (later, later))
+    _path(store, OTHER).unlink()
+    clock.now = START + records.RETENTION_SECS
+    store._swept_at = None
+    store.sweep()
+    assert _side(store).exists()
+    assert not _side(store, OTHER).exists()
+
+
+def test_a_discarded_or_expired_record_takes_its_side_file_with_it(
+    store: ResponseStore, clock: _Clock
+) -> None:
+    store.save(_with_call())
+    store.discard(ID)
+    assert not _side(store).exists()
+    store.save(_with_call(OTHER))
+    clock.now = START + records.RETENTION_SECS
+    assert store.load(OTHER) is None
+    assert not _side(store, OTHER).exists()
+
+
+def test_a_side_file_with_non_ascii_text_is_utf8_and_reads_back_whole(
+    store: ResponseStore,
+) -> None:
+    record = _with_call()
+    # Accented, wide, astral, and half of a surrogate pair, which JSON can carry.
+    text = "café 日本語 \U0001f600 \ud800"
+    record["response"]["output"][0]["arguments"] = text
+    store.save(record)
+    raw = _side(store).read_bytes()
+    assert "café 日本語 \U0001f600".encode() in raw
+    assert b"\\u" not in raw
+    loaded = store.load(ID)
+    assert loaded is not None
+    assert loaded["response"]["output"][0]["arguments"] == text
+    assert loaded == record
+
+
+def test_the_sweep_removes_an_expired_records_side_file_met_before_it(
+    store: ResponseStore, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save({**_with_call(), records.SCHEDULE_FIELD: True})
+    real = os.scandir
+
+    def side_files_first(path: Any) -> Any:
+        if not isinstance(path, (str, os.PathLike)) or Path(path) != store.directory:
+            return real(path)
+        with real(path) as entries:
+            return sorted(entries, key=lambda e: e.name.endswith(records._SUFFIX))
+
+    monkeypatch.setattr(records.os, "scandir", side_files_first)
+    clock.now = START + records.RETENTION_SECS
+    store._swept_at = None
+    assert store.sweep() == 1
+    assert not _path(store).exists()
+    assert not _side(store).exists()
+    assert not _marker(store).exists()
